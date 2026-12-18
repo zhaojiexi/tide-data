@@ -1,0 +1,24 @@
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && ($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web")'
+    - when: never
+
+sync:
+  image: python:3.12
+  resource_group: publish-data
+  timeout: 20m
+  script:
+    - python scripts/collect.py
+    - |
+      set -eu
+      git add -- data/manifest.json data/stats.json
+      if git diff --cached --quiet; then
+        echo "No data changes."
+        exit 0
+      fi
+      git -c user.name="Stats sync" -c user.email="stats-sync@noreply.invalid" \
+        commit -m "Update match statistics"
+      # Only supply the temporary job credential on Git's get request.
+      git -c credential.helper= \
+        -c 'credential.helper=!f() { if test "$1" = get; then printf "%s\n" "username=gitlab-ci-token" "password=$CI_JOB_TOKEN"; fi; }; f' \
+        push "${CI_PROJECT_URL}.git" HEAD:refs/heads/main
