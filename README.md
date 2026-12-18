@@ -1,12 +1,23 @@
 # 海克斯大乱斗统计数据
 
-客户端从 `main` 分支的 `data/manifest.json` 获取游戏版本、统计日期、批次和 SHA-256，再读取同目录的 `stats.json`。单卡按综合、第 1 至 4 轮排列，`null` 表示该轮缺少记录。组合只收录上游公布的配对。所有胜率均为 0 至 1 之间的小数。
+潮汐海斗 0.1.7 优先从腾讯云 COS 检查更新，失败时可回退到 GitHub。仓库的 `data/manifest.json` 记录游戏版本、统计日期、批次和 `stats.json` 的 SHA-256。[客户端仓库的 COS 同步任务](https://github.com/zhaojiexi/tide-client/actions/workflows/cos.yml) 每小时第 47 分钟检查一次，核对数据后按需发布到腾讯云。
+
+## 统计口径
+
+胜率和出场率均为 0 至 1 之间的小数。单卡按综合、第 1 至 4 轮排列，`null` 表示该轮缺少记录。组合只收录上游公布的配对。
+
+采集修订号 02 新增两项英雄统计。
+
+- `spells` 的每条记录为 `[[技能 ID, 技能 ID], 胜率, 场次, 出场率]`。技能中文名见顶层 `spellNames`。
+- `starters` 的每条记录为 `[[装备 ID, …], 胜率, 场次]`，保留重复购买的装备。采集器对比各流派三件套路线的场次，只取场次最多的那条路线下的出门装统计。这些胜率只代表走该路线的对局。
+
+单个英雄缺少某项时保留空列表。如果整批缺少任意一项，或出现无法识别的技能、出门装 ID，任务会在发布前停止，保留原有数据。
 
 ## GitHub 自动更新
 
 公开仓库为 [zhaojiexi/tide-data](https://github.com/zhaojiexi/tide-data)，默认分支为 `main`。客户端可以匿名读取[更新清单](https://raw.githubusercontent.com/zhaojiexi/tide-data/main/data/manifest.json)和[统计数据](https://raw.githubusercontent.com/zhaojiexi/tide-data/main/data/stats.json)。
 
-将 `.github/workflows/sync.yml` 或 `scripts/collect.py` 的变更推送到 `main` 时，GitHub Actions 会执行一次同步。定时计划为北京时间每天 00:17、04:17、08:17、12:17、16:17 和 20:17，实际启动时间可能延后。要立即检查，请在 [Sync Tide statistics](https://github.com/zhaojiexi/tide-data/actions/workflows/sync.yml) 页面点击 **Run workflow**，选择 `main` 并运行。
+将 `.github/workflows/sync.yml`、`scripts/collect.py` 或 `tests/test_collect.py` 的变更推送到 `main` 时，GitHub Actions 会先运行离线测试，再执行一次同步。定时计划为北京时间每天 00:17、04:17、08:17、12:17、16:17 和 20:17，实际启动时间可能延后。要立即检查，请在 [Sync Tide statistics](https://github.com/zhaojiexi/tide-data/actions/workflows/sync.yml) 页面点击 **Run workflow**，选择 `main` 并运行。
 
 任务使用 GitHub 提供的临时 `GITHUB_TOKEN`，仅申请 `contents: write`，仓库需启用 Actions 并允许工作流向 `main` 推送。每次仅提交有变化的两个数据文件，数据提交不会再次触发同步。若分支在采集期间更新导致推送冲突，重新运行即可。[GitHub 权限说明](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions)
 
@@ -20,4 +31,4 @@
 
 ## 数据来源
 
-全分段英雄、单卡、轮次、组合、出装与加点统计，以及英雄名单、中文名称、符文稀有度和装备类别均来自 [ARAMKit](https://aramkit.cn/zh-CN)，按客户端所需格式整理。应用按版本清单中的 `resourcePath` 读取 `zh-CN/resources/` 下的 `champions.json`、`augments.json` 和 `items.json`，并在本地生成英雄中文名称和称号的拼音首字母。[ARAMKit 使用条款](https://aramkit.cn/zh-CN/terms)
+全分段英雄、单卡、轮次、组合、召唤师技能、出门装、出装与加点统计均来自 [ARAMKit](https://aramkit.cn/zh-CN)。采集器按版本清单中的 `resourcePath` 读取 `zh-CN/resources/` 下的 `champions.json`、`augments.json` 和 `items.json`，并在本地生成英雄中文名称和称号的拼音首字母。召唤师技能中文名按[腾讯技能目录](https://game.gtimg.cn/images/lol/act/img/js/summonerskillList/summonerskill_list.js)整理并内置，采集时无需访问腾讯接口。[ARAMKit 使用条款](https://aramkit.cn/zh-CN/terms)

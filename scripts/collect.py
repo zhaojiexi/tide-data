@@ -17,7 +17,14 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 KIT = "https://data.aramkit.cn/"
 # Increment for a transformation change that should republish the same upstream batch.
-COLLECTOR_REVISION = 1
+COLLECTOR_REVISION = 2
+
+# Static Chinese labels from Tencent. Match statistics still use ARAMKit's batch.
+SPELL_SOURCE = "https://game.gtimg.cn/images/lol/act/img/js/summonerskillList/summonerskill_list.js"
+SPELL_NAMES = {
+    "1": "净化", "4": "闪现", "6": "幽灵疾步", "7": "治疗术",
+    "13": "清晰术", "14": "引燃", "21": "屏障", "32": "标记",
+}
 
 # GB2312 level-one characters are grouped by pinyin. Handle the other characters
 # in champion names explicitly so search by initials also works offline.
@@ -108,7 +115,7 @@ def metadata(resource_path, cache):
 def result(row):
     win = row["winRate"]
     count = row["sampleCount"]
-    if not 0 <= win <= 1 or type(count) is not int or count < 1:
+    if type(win) not in (int, float) or not 0 <= win <= 1 or type(count) is not int or count < 1:
         raise ValueError(f"Invalid record with win rate {win} and count {count}")
     return [win, count]
 
@@ -139,7 +146,19 @@ def champion_stats(detail, champion, items):
         target = boots if "Boots" in item["categories"] else equipment
         target.append([item_id, *result(row)])
 
+    spells = []
+    for row in detail.get("summoners", []):
+        ids = [spell["id"] for spell in row["spells"]]
+        pick = row["pickRate"]
+        if (len(ids) != 2 or any(type(i) is not int for i in ids) or ids[0] == ids[1]
+                or type(pick) not in (int, float) or not 0 <= pick <= 1):
+            raise ValueError("Invalid summoner spell combination")
+        if not all(str(spell) in SPELL_NAMES for spell in ids):
+            raise ValueError(f"Update the spell catalogue for IDs {ids}")
+        spells.append([ids, *result(row), pick])
+
     builds, styles = [], []
+    most_played = None
     for style in detail["builds"]["filtered"]["archetypes"]:
         for profile in style["profiles"]:
             for route in profile["routes"]:
@@ -148,6 +167,18 @@ def champion_stats(detail, champion, items):
                     raise ValueError("Unexpected purchase order")
                 builds.append([ids, *result(route)])
                 styles.append(style["key"])
+                # A route's pickRate is relative to its own profile. Compare counts
+                # across profiles to find the most common order for this champion.
+                if most_played is None or route["sampleCount"] > most_played["sampleCount"]:
+                    most_played = route
+    starters = []
+    if most_played:
+        for row in most_played.get("starters", []):
+            ids = [item["id"] for item in row["items"]]
+            if any(type(i) is not int or str(i) not in items for i in ids):
+                raise ValueError(f"Invalid starter items {ids}")
+            if ids:
+                starters.append([ids, *result(row)])
     skills = []
     for row in detail["skills"]:
         order = row["order"].split(">")
@@ -161,7 +192,7 @@ def champion_stats(detail, champion, items):
         "tier": detail["champion"]["tier"], "pick": stats["pickRate"],
         "win": win, "games": games, "augments": augments, "pairs": pairs,
         "items": equipment, "boots": boots, "builds": builds,
-        "buildStyles": styles, "skills": skills,
+        "buildStyles": styles, "skills": skills, "spells": spells, "starters": starters,
     }
 
 
@@ -243,19 +274,24 @@ def collect(output, cache):
             known_cards.update([str(left), str(right)])
         for item, *_ in hero["items"] + hero["boots"]:
             known_items.add(str(item))
-        for order, *_ in hero["builds"]:
+        for order, *_ in hero["builds"] + hero["starters"]:
             known_items.update(map(str, order))
     if not any(hero["pairs"] for hero in heroes.values()):
         raise ValueError("No augment pairs in snapshot")
+    for field in ("spells", "starters"):
+        if not any(hero[field] for hero in heroes.values()):
+            raise ValueError(f"No {field} in snapshot; existing statistics retained.")
     sources = {
         "stats": "https://aramkit.cn/zh-CN",
         "index": KIT + "data/versions.json",
         "metadata": KIT + batch["resourcePath"] + "/zh-CN/resources/",
+        "spellNames": SPELL_SOURCE,
     }
     data = encode({
         **header, "matches": batch["allMatches"], "sources": sources, "heroes": heroes,
         "augments": {key: augments[key] for key in sorted(known_cards)},
         "items": {key: items[key]["name"] for key in sorted(known_items)},
+        "spellNames": SPELL_NAMES,
     })
     write_file(snapshot, data)
     write_file(manifest, encode({
