@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import time
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
@@ -15,14 +16,19 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 KIT = "https://data.aramkit.cn/"
-PUBLIC = "https://raw.githubusercontent.com/czgreat/aramhex-data/main/"
-TENCENT = "https://game.gtimg.cn/images/lol/act/img/js/"
-SOURCES = {
-    "stats": "https://aramkit.cn/zh-CN",
-    "metadata": "https://github.com/czgreat/aramhex-data",
-    "license": "https://creativecommons.org/licenses/by-nc/4.0/",
-    "keywords": TENCENT + "heroList/hero_list.js",
-    "supplement": TENCENT + "kiwi/kiwi_augments.json",
+# Increment for a transformation change that should republish the same upstream batch.
+COLLECTOR_REVISION = 1
+
+# GB2312 level-one characters are grouped by pinyin. Handle the other characters
+# in champion names explicitly so search by initials also works offline.
+INITIALS = "abcdefghjklmnopqrstwxyz"
+INITIAL_BOUNDARIES = [ch.encode("gb2312") for ch in "啊芭擦搭蛾发噶哈击喀垃妈拿哦啪期然撒塌挖昔压匝"]
+EXTRA_INITIALS = {
+    "蓓": "b", "黛": "d", "芙": "f", "斐": "f", "彗": "h", "羁": "j", "迦": "j",
+    "珏": "j", "皎": "j", "婕": "j", "鲛": "j", "铠": "k", "蔻": "k", "璐": "l",
+    "籁": "l", "翎": "l", "菈": "l", "冥": "m", "咪": "m", "芮": "r", "镕": "r",
+    "娑": "s", "殇": "s", "雯": "w", "薇": "w", "娅": "y", "芸": "y", "魇": "y",
+    "垭": "y", "长": "z",
 }
 
 
@@ -55,28 +61,47 @@ def write_file(path, data):
         staged.unlink(missing_ok=True)
 
 
-def metadata(index, public_dir):
-    def read(name):
-        if public_dir:
-            data = (public_dir / name).read_bytes()
+def initials(text):
+    letters = []
+    for ch in text:
+        if ch in EXTRA_INITIALS:
+            letters.append(EXTRA_INITIALS[ch])
         else:
-            data = download(PUBLIC + index["path"] + "/" + name)
-        if hashlib.sha256(data).hexdigest() != index["files"][name]["sha256"]:
-            raise ValueError(f"Metadata integrity check failed for {name}")
-        return json.loads(data)
+            encoded = ch.encode("gb2312", errors="ignore")
+            if INITIAL_BOUNDARIES[0] <= encoded < b"\xd8\xa1":
+                letters.append(INITIALS[bisect_right(INITIAL_BOUNDARIES, encoded) - 1])
+    return "".join(letters)
 
-    heroes = read("heroes.json")
-    augments = read("augments.json")
-    items = read("item_metadata.json")
-    keywords = json.loads(download(SOURCES["keywords"]))["hero"]
-    for row in keywords:
-        if row["heroId"] in heroes:
-            heroes[row["heroId"]]["keywords"] = row["keywords"]
-    for row in json.loads(download(SOURCES["supplement"])):
-        aid = str(row["augmentID"])
-        rarity = row["level"].removeprefix("k").lower()
-        if aid not in augments and rarity in {"silver", "gold", "prismatic"}:
-            augments[aid] = {"name": row["name_cn"], "rarity": rarity}
+
+def metadata(resource_path, cache):
+    def read(name):
+        path = resource_path + "/zh-CN/resources/" + name + ".json"
+        local = cache / path
+        blob = local.read_bytes() if local.exists() else download(KIT + path)
+        rows = json.loads(blob)
+        if not isinstance(rows, dict) or not rows:
+            raise ValueError(f"Invalid {name} catalogue")
+        for key, row in rows.items():
+            if not re.fullmatch(r"[0-9]+", key) or not row["name"].strip():
+                raise ValueError(f"Invalid {name} resource: {key}")
+        if not local.exists():
+            write_file(local, blob)
+        return rows
+
+    heroes = {}
+    for hid, row in read("champions").items():
+        # The zh-CN resource stores the personal name in title, e.g. 亚索.
+        name, title = row["title"].strip(), row["name"].strip()
+        if not name or hid == "0":
+            raise ValueError(f"Invalid champion {hid}")
+        keys = [name, title, row["riotId"], row["slug"], initials(name), initials(title)]
+        heroes[hid] = {"name": name, "title": title, "keywords": ",".join(keys)}
+    augments = {}
+    for aid, row in read("augments").items():
+        if row["rarity"] not in {"silver", "gold", "prismatic"}:
+            raise ValueError(f"Unknown rarity for augment {aid}")
+        augments[aid] = {"name": row["name"], "rarity": row["rarity"]}
+    items = read("items")
     return heroes, augments, items
 
 
@@ -111,7 +136,7 @@ def champion_stats(detail, champion, items):
     for row in detail["items"]["filtered"]["all"]:
         item_id = row["id"]
         item = items[str(item_id)]
-        target = boots if "Boots" in item.get("types", []) else equipment
+        target = boots if "Boots" in item["categories"] else equipment
         target.append([item_id, *result(row)])
 
     builds, styles = [], []
@@ -152,19 +177,28 @@ def version_key(header):
     )
 
 
-def collect(output, cache, public_dir):
+def snapshot_header(batch):
+    patch = batch["version"]
+    day = date.fromisoformat(batch["dataDate"])
+    for key, directory in (("dataPath", "data"), ("resourcePath", "resources")):
+        prefix = re.escape(f"{directory}/{patch}-")
+        if not re.fullmatch(prefix + r"[a-zA-Z0-9_-]+", batch[key]):
+            raise ValueError(f"Unexpected ARAMKit path for {key}")
+    seq = int(day.strftime("%Y%m%d")) * 100 + COLLECTOR_REVISION
+    if not 1 <= COLLECTOR_REVISION <= 99 or seq > 2_147_483_647:
+        raise ValueError("Invalid revision for the client's Int32 manifest")
+    return {
+        "schema": 1, "patch": batch["version"], "date": batch["dataDate"],
+        "publicDate": batch["dataDate"], "revision": batch["dataPath"].split("/")[-1],
+        "resourceRevision": batch["resourcePath"].split("/")[-1],
+        "build": batch["buildTimeUnixMs"], "publicSeq": seq,
+    }
+
+
+def collect(output, cache):
     kit_index = json.loads(download(KIT + "data/versions.json"))
     batch = next(row for row in kit_index["versions"] if row["version"] == kit_index["latest"])
-    public = json.loads((public_dir / "latest.json").read_bytes() if public_dir else download(PUBLIC + "latest.json"))
-    if public["patch"] != batch["version"] or public.get("mode") != "normal":
-        raise ValueError("Waiting for matching normal-mode metadata. Existing statistics retained.")
-    if not re.fullmatch(r"data/[A-Za-z0-9._-]+", batch["dataPath"]) or ".." in batch["dataPath"]:
-        raise ValueError("Unexpected ARAMKit snapshot path")
-    header = {
-        "schema": 1, "patch": batch["version"], "date": batch["dataDate"],
-        "publicDate": public["snapshot_at"][:10], "revision": batch["dataPath"].split("/")[-1],
-        "build": batch["buildTimeUnixMs"], "publicSeq": public["seq"],
-    }
+    header = snapshot_header(batch)
     manifest = output / "manifest.json"
     snapshot = output / "stats.json"
     current = version_key(header)
@@ -177,9 +211,7 @@ def collect(output, cache, public_dir):
                 print(f"Already current: {header['revision']}")
                 return
 
-    names, augments, items = metadata(public, public_dir)
-    if not names or not all(hid.isdecimal() for hid in names):
-        raise ValueError("Invalid champion roster")
+    names, augments, items = metadata(batch["resourcePath"], cache)
     cache_dir = cache / batch["dataPath"]
 
     def load(hid):
@@ -215,8 +247,13 @@ def collect(output, cache, public_dir):
             known_items.update(map(str, order))
     if not any(hero["pairs"] for hero in heroes.values()):
         raise ValueError("No augment pairs in snapshot")
+    sources = {
+        "stats": "https://aramkit.cn/zh-CN",
+        "index": KIT + "data/versions.json",
+        "metadata": KIT + batch["resourcePath"] + "/zh-CN/resources/",
+    }
     data = encode({
-        **header, "matches": batch["allMatches"], "sources": SOURCES, "heroes": heroes,
+        **header, "matches": batch["allMatches"], "sources": sources, "heroes": heroes,
         "augments": {key: augments[key] for key in sorted(known_cards)},
         "items": {key: items[key]["name"] for key in sorted(known_items)},
     })
@@ -231,6 +268,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "data")
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
-    parser.add_argument("--public-dir", type=Path, help="Optional local copy of AramHex public metadata")
     args = parser.parse_args()
-    collect(args.output, args.cache, args.public_dir)
+    collect(args.output, args.cache)
