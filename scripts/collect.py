@@ -17,7 +17,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 KIT = "https://data.aramkit.cn/"
 # Increment for a transformation change that should republish the same upstream batch.
-COLLECTOR_REVISION = 2
+COLLECTOR_REVISION = 3
+WEAPON_OF_DESTINY = 3081
 
 # Static Chinese labels from Tencent. Match statistics still use ARAMKit's batch.
 SPELL_SOURCE = "https://game.gtimg.cn/images/lol/act/img/js/summonerskillList/summonerskill_list.js"
@@ -120,6 +121,27 @@ def result(row):
     return [win, count]
 
 
+def destiny_items(equipment, items):
+    # Use only explicitly attributed first items. Three-item build routes have
+    # different denominators and may include some of the same matches.
+    first = equipment.get("unfiltered", {}).get("slots", {}).get("1", [])
+    rows, seen = [], set()
+    for item in first:
+        for stat in item.get("augmentSpecific", []):
+            if stat.get("id") != WEAPON_OF_DESTINY or stat.get("slot") != 1:
+                continue
+            if type(stat["id"]) is not int or type(stat["slot"]) is not int:
+                raise ValueError("Invalid Weapon of Destiny attribution")
+            item_id = item["id"]
+            if type(item_id) is not int or item_id <= 0 or str(item_id) not in items:
+                raise ValueError(f"Invalid Weapon of Destiny item {item_id}")
+            if item_id in seen:
+                raise ValueError(f"Duplicate Weapon of Destiny item {item_id}")
+            seen.add(item_id)
+            rows.append([item_id, *result(stat)])
+    return rows
+
+
 def champion_stats(detail, champion, items):
     stats = detail["champion"]["stats"]
     win, games = result(stats)
@@ -193,6 +215,7 @@ def champion_stats(detail, champion, items):
         "win": win, "games": games, "augments": augments, "pairs": pairs,
         "items": equipment, "boots": boots, "builds": builds,
         "buildStyles": styles, "skills": skills, "spells": spells, "starters": starters,
+        "destinyItems": destiny_items(detail["items"], items),
     }
 
 
@@ -272,13 +295,13 @@ def collect(output, cache):
         known_cards.update(hero["augments"])
         for left, right, *_ in hero["pairs"]:
             known_cards.update([str(left), str(right)])
-        for item, *_ in hero["items"] + hero["boots"]:
+        for item, *_ in hero["items"] + hero["boots"] + hero["destinyItems"]:
             known_items.add(str(item))
         for order, *_ in hero["builds"] + hero["starters"]:
             known_items.update(map(str, order))
     if not any(hero["pairs"] for hero in heroes.values()):
         raise ValueError("No augment pairs in snapshot")
-    for field in ("spells", "starters"):
+    for field in ("spells", "starters", "destinyItems"):
         if not any(hero[field] for hero in heroes.values()):
             raise ValueError(f"No {field} in snapshot; existing statistics retained.")
     sources = {
