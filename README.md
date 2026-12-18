@@ -2,13 +2,13 @@
 
 客户端从 `main` 分支的 `data/manifest.json` 获取游戏版本、统计日期、批次和 SHA-256，再读取同目录的 `stats.json`。单卡按综合、第 1 至 4 轮排列，`null` 表示该轮缺少记录。组合只收录上游公布的配对。所有胜率均为 0 至 1 之间的小数。
 
-## 在极狐 GitLab 启用更新
+## GitHub 自动更新
 
-1. 将本目录内容放进项目根目录，默认分支设为 `main`。供客户端匿名读取时，将项目和仓库设为公开。可使用浏览器无痕窗口检查 `https://jihulab.com/命名空间/项目名/-/raw/main/data/manifest.json` 是否直接显示 JSON。
-2. 确保项目有能运行 `python:3.12` 容器的 Runner。在「设置 → CI/CD → 作业令牌权限 → 其他权限」启用「允许向仓库发出 Git 推送请求」（Allow Git push requests to the repository）。计划所有者与手动运行人需要向 `main` 推送的权限，受保护分支也要允许相应角色推送。[作业令牌设置](https://docs.gitlab.com/ci/jobs/ci_job_token/#allow-git-push-requests-to-your-project-repository)
-3. 在「构建 → 流水线计划」创建计划，选择 `main`、时区 `Asia/Shanghai` 和表达式 `17 */4 * * *`。每天从北京时间 00:17 开始，每四小时检查一次。[定时流水线](https://docs.gitlab.cn/docs/jh/ci/pipelines/schedules/)
+公开仓库为 [zhaojiexi/tide-data](https://github.com/zhaojiexi/tide-data)，默认分支为 `main`。客户端可以匿名读取[更新清单](https://raw.githubusercontent.com/zhaojiexi/tide-data/main/data/manifest.json)和[统计数据](https://raw.githubusercontent.com/zhaojiexi/tide-data/main/data/stats.json)。
 
-需要立即检查时，在「构建 → 流水线 → 新建流水线」选择 `main` 并运行。只有手动和定时流水线会执行采集。任务串行运行，使用 GitLab 自动签发的 `CI_JOB_TOKEN` 写回本项目。没有数据变化时跳过提交。分支在采集期间更新导致推送冲突时，从最新的 `main` 重新运行。
+首次将 `.github/workflows/sync.yml` 推送到 `main` 或之后修改该文件时，GitHub Actions 会执行一次同步。定时计划为北京时间每天 00:17、04:17、08:17、12:17、16:17 和 20:17，实际启动时间可能延后。要立即检查，请在 [Sync Tide statistics](https://github.com/zhaojiexi/tide-data/actions/workflows/sync.yml) 页面点击 **Run workflow**，选择 `main` 并运行。
+
+任务使用 GitHub 提供的临时 `GITHUB_TOKEN`，仅申请 `contents: write`，仓库需启用 Actions 并允许工作流向 `main` 推送。每次仅提交有变化的两个数据文件，数据提交不会再次触发同步。若分支在采集期间更新导致推送冲突，重新运行即可。[GitHub 权限说明](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions)
 
 ## 本地维护
 
