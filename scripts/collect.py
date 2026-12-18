@@ -7,7 +7,8 @@ import re
 import time
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime
+from http.client import HTTPException
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
@@ -17,8 +18,10 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 KIT = "https://data.aramkit.cn/"
 # Increment for a transformation change that should republish the same upstream batch.
-COLLECTOR_REVISION = 3
+COLLECTOR_REVISION = 4
 WEAPON_OF_DESTINY = 3081
+ARAMHEX = "https://raw.githubusercontent.com/czgreat/aramhex-data/"
+PENTAKILL_IDS = ("3170", "3171", "3172", "3173")
 
 # Static Chinese labels from Tencent. Match statistics still use ARAMKit's batch.
 SPELL_SOURCE = "https://game.gtimg.cn/images/lol/act/img/js/summonerskillList/summonerskill_list.js"
@@ -121,6 +124,90 @@ def result(row):
     return [win, count]
 
 
+def pentakill_header(patch, seq, stamp):
+    if (type(seq) is not int or not 0 < seq <= 2_147_483_647 or not isinstance(stamp, str)
+            or datetime.fromisoformat(stamp).tzinfo is None):
+        raise ValueError("Invalid AramHex sequence or timestamp")
+    return {
+        "schema": 1, "source": "https://github.com/czgreat/aramhex-data",
+        "license": "CC BY-NC 4.0", "region": "CN", "patch": patch,
+        "seq": seq, "snapshotAt": stamp,
+    }
+
+
+def pentakill_rows(table, heroes, *, packed=False):
+    """Keep map bonuses out of the regular augment catalogue and stage tables."""
+    if not isinstance(table, dict) or (packed and set(table) != set(heroes)):
+        raise ValueError("Invalid Pentakill champion table")
+    output = {}
+    for hid in sorted(heroes, key=int):
+        choices = table[hid]
+        if not isinstance(choices, dict) or (packed and set(choices).difference(PENTAKILL_IDS)):
+            raise ValueError(f"Invalid Pentakill choices for {hid}")
+        rows = {}
+        for aid in PENTAKILL_IDS:
+            if aid not in choices:
+                continue
+            row = choices[aid]
+            if packed:
+                if not isinstance(row, list) or len(row) != 3:
+                    raise ValueError("Invalid cached Pentakill row")
+                rate, games, low = row
+            else:
+                rate, games, low = row["win_rate"], row["games"], row["low_sample"]
+            if (type(games) is not int or not 0 < games <= 2_147_483_647
+                    or type(rate) not in (int, float) or not 0 <= rate <= 1
+                    or low is not (games < 3000)):
+                raise ValueError(f"Invalid Pentakill sample for {hid}/{aid}")
+            # The source rounds to six decimals. A compact snapshot omits wins.
+            wins = round(rate * games) if packed else row["wins"]
+            if (type(wins) is not int or not 0 <= wins <= games
+                    or abs(rate - wins / games) > 0.000000500001):
+                raise ValueError(f"Inconsistent Pentakill win rate for {hid}/{aid}")
+            rows[aid] = [rate, games, low]
+        if not rows:
+            raise ValueError(f"No Pentakill statistics for {hid}")
+        output[hid] = rows
+    return output
+
+
+def pentakill_stats(patch, heroes, previous_blob):
+    fallback = None
+    if previous_blob:
+        try:
+            old = json.loads(previous_blob)
+            cached = old.get("pentakill")
+            if old.get("patch") == patch and cached is not None:
+                header = pentakill_header(patch, cached["seq"], cached["snapshotAt"])
+                if (type(cached["schema"]) is not int
+                        or any(cached.get(k) != value for k, value in header.items())):
+                    raise ValueError("Invalid cached Pentakill metadata")
+                fallback = {**header, "heroes": pentakill_rows(cached["heroes"], heroes, packed=True)}
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            print(f"Skipping invalid cached Pentakill data: {exc}")
+
+    try:
+        index = json.loads(download(ARAMHEX + "main/latest.json"))
+        path = f"patches/{patch}/normal"
+        if (type(index["schema_version"]) is not int or index["schema_version"] != 1
+                or index["patch"] != patch or index["mode"] != "normal" or index["path"] != path):
+            raise ValueError("Incompatible AramHex manifest")
+        seq = index["seq"]
+        header = pentakill_header(patch, seq, index["snapshot_at"])
+        if fallback and seq <= fallback["seq"]:
+            return fallback
+        meta = index["files"]["hero_augments.json"]
+        raw = download(ARAMHEX + f"data-v{seq}/{path}/hero_augments.json")
+        if (type(meta["size"]) is not int or len(raw) != meta["size"]
+                or hashlib.sha256(raw).hexdigest() != meta["sha256"]):
+            raise ValueError("Invalid AramHex size or checksum")
+        return {**header, "heroes": pentakill_rows(json.loads(raw), heroes)}
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError) as exc:
+        print(f"Pentakill refresh failed: {exc}. " +
+              ("Keeping same-patch statistics." if fallback else "Omitting map statistics."))
+        return fallback
+
+
 def destiny_items(equipment, items):
     # Use only explicitly attributed first items. Three-item build routes have
     # different denominators and may include some of the same matches.
@@ -147,16 +234,20 @@ def champion_stats(detail, champion, items):
     win, games = result(stats)
     augments = {}
     for row in detail["augments"]["all"]:
-        augments[str(row["id"])] = [result(row), None, None, None, None]
+        if str(row["id"]) not in PENTAKILL_IDS:
+            augments[str(row["id"])] = [result(row), None, None, None, None]
     for stage, rows in detail["augments"]["stages"].items():
         if stage not in {"1", "2", "3", "4"}:
             raise ValueError(f"Unknown augment stage {stage}")
         for row in rows:
-            augments[str(row["id"])][int(stage)] = result(row)
+            if str(row["id"]) not in PENTAKILL_IDS:
+                augments[str(row["id"])][int(stage)] = result(row)
 
     pairs = []
     for row in detail["augmentCombinations"]:
         left, right = sorted(row["augmentIds"])
+        if str(left) in PENTAKILL_IDS or str(right) in PENTAKILL_IDS:
+            continue
         if left == right:
             raise ValueError("Duplicate augment in pair")
         pairs.append([left, right, *result(row)])
@@ -256,14 +347,18 @@ def collect(output, cache):
     manifest = output / "manifest.json"
     snapshot = output / "stats.json"
     current = version_key(header)
+    previous_blob = None
     if manifest.exists():
         previous = json.loads(manifest.read_bytes())
         if any(new < old for new, old in zip(current, version_key(previous))):
             raise ValueError("Upstream returned an older batch. Existing statistics retained.")
-        if snapshot.exists() and all(previous.get(k) == v for k, v in header.items()):
-            if hashlib.sha256(snapshot.read_bytes()).hexdigest() == previous.get("sha256"):
-                print(f"Already current: {header['revision']}")
-                return
+        if snapshot.exists() and previous["patch"] == header["patch"]:
+            blob = snapshot.read_bytes()
+            if len(blob) == previous.get("size") and hashlib.sha256(blob).hexdigest() == previous.get("sha256"):
+                if all(previous.get(k) == v for k, v in header.items()):
+                    print(f"Already current: {header['revision']}")
+                    return
+                previous_blob = blob
 
     names, augments, items = metadata(batch["resourcePath"], cache)
     cache_dir = cache / batch["dataPath"]
@@ -310,12 +405,16 @@ def collect(output, cache):
         "metadata": KIT + batch["resourcePath"] + "/zh-CN/resources/",
         "spellNames": SPELL_SOURCE,
     }
-    data = encode({
+    doc = {
         **header, "matches": batch["allMatches"], "sources": sources, "heroes": heroes,
         "augments": {key: augments[key] for key in sorted(known_cards)},
         "items": {key: items[key]["name"] for key in sorted(known_items)},
         "spellNames": SPELL_NAMES,
-    })
+    }
+    pentakill = pentakill_stats(header["patch"], heroes, previous_blob)
+    if pentakill:
+        doc["pentakill"] = pentakill
+    data = encode(doc)
     write_file(snapshot, data)
     write_file(manifest, encode({
         **header, "file": "stats.json", "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),

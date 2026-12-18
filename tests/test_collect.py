@@ -1,4 +1,4 @@
-"""Offline collector checks using one synthetic ARAMKit champion and two routes."""
+"""Offline collector checks using synthetic ARAMKit and AramHex responses."""
 
 import hashlib
 import json
@@ -19,6 +19,10 @@ CHAMPION = {"name": "亚索", "title": "疾风剑豪"}
 ITEMS = {str(i): {"name": str(i), "categories": []} for i in (3032, 6333, 123430, 1036, 3144, 1038)}
 ITEMS["1036"]["name"] = "长剑"
 ITEMS["3153"] = {"name": "破败王者之刃", "categories": []}
+LATEST = "https://raw.githubusercontent.com/czgreat/aramhex-data/main/latest.json"
+TAG = "https://raw.githubusercontent.com/czgreat/aramhex-data/data-v28/patches/16.24/normal/hero_augments.json"
+STAMP = "2026-12-18T01:00:00+08:00"
+BONUS = dict(games=3000, wins=1000, win_rate=.333333, low_sample=False)
 
 
 def ids(*values):
@@ -56,6 +60,17 @@ def most_played(raw):
 
 
 class ChampionTests(unittest.TestCase):
+    def test_map_bonuses_excluded_from_regular_stats(self):
+        data = detail()
+        for aid in range(3170, 3174):
+            bonus = dict(id=aid, winRate=.5, sampleCount=4)
+            data["augments"]["all"].append(bonus)
+            data["augments"]["stages"]["1"].append(bonus)
+            for other in (1058, 4000):
+                data["augmentCombinations"].append(dict(augmentIds=[aid, other], winRate=.5, sampleCount=4))
+        self.assertEqual(collect.champion_stats(data, CHAMPION, ITEMS),
+                         collect.champion_stats(detail(), CHAMPION, ITEMS))
+
     def test_destiny_uses_only_explicit_first_item_stats(self):
         data = detail()
         self.assertEqual(collect.champion_stats(data, CHAMPION, ITEMS)["destinyItems"], [[3153, .6255, 71]])
@@ -151,15 +166,104 @@ class SnapshotTests(unittest.TestCase):
             base + "augments.json": {str(i): dict(name=str(i), rarity="gold") for i in (1058, 3048, 3081)},
             base + "items.json": ITEMS,
             collect.KIT + BATCH["dataPath"] + "/stats/all/champion-details/157.json": detail(),
+            LATEST: dict(schema_version=1, seq=28, patch="16.24", mode="normal",
+                         path="patches/16.24/normal", snapshot_at=STAMP),
+            TAG: {"157": {"3170": BONUS.copy(), "3173": dict(games=2, wins=1, win_rate=.5, low_sample=True),
+                          "1058": BONUS.copy()}},
         }
+        self.rehash()
+
+    def rehash(self):
+        raw = collect.encode(self.responses[TAG])
+        self.responses[LATEST]["files"] = {
+            "hero_augments.json": dict(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())}
 
     def refresh(self):
-        with patch.object(collect, "download", side_effect=lambda url: collect.encode(self.responses[url])), \
+        with patch.object(collect, "download", side_effect=lambda url: collect.encode(self.responses[url])) as fetch, \
                 patch.object(collect.time, "sleep"):
             collect.collect(self.output, self.cache)
+            return fetch
+
+    def test_map_full_roster_and_missing_skills(self):
+        rows = {str(h): {"3171": BONUS, "3172": BONUS} for h in range(1, 174)}
+        rows["173"] = {"3170": BONUS}
+        self.responses[TAG] = rows
+        self.rehash()
+        with patch.object(collect, "download", side_effect=lambda url: collect.encode(self.responses[url])):
+            table = collect.pentakill_stats("16.24", rows, None)["heroes"]
+            self.assertEqual(len(table), 173)
+            self.assertEqual(table["173"], {"3170": [.333333, 3000, False]})
+            self.assertEqual(set(table["1"]), {"3171", "3172"})
+            rows["173"] = {"1058": BONUS}
+            self.rehash()
+            self.assertIsNone(collect.pentakill_stats("16.24", rows, None))
+
+    def test_map_rejects_bad_metadata_or_checksum_without_stopping_regular_batch(self):
+        for changes in (dict(schema_version=True), dict(schema_version=2), dict(patch="16.23"),
+                        dict(mode="ranked"), dict(path="../other"), dict(seq=0), dict(seq=True),
+                        dict(seq="28"), dict(snapshot_at="yesterday")):
+            with self.subTest(changes=changes), patch.dict(self.responses[LATEST], changes):
+                self.batch["buildTimeUnixMs"] += 1
+                fetch = self.refresh()
+                self.assertNotIn("pentakill", json.loads(self.stats.read_bytes()))
+                self.assertEqual(fetch.call_args.args, (LATEST,))
+        meta = self.responses[LATEST]["files"]["hero_augments.json"]
+        for changes in (dict(size=1), dict(sha256="a" * 64)):
+            with self.subTest(changes=changes), patch.dict(meta, changes):
+                self.batch["buildTimeUnixMs"] += 1
+                self.refresh()
+                snapshot = json.loads(self.stats.read_bytes())
+                self.assertNotIn("pentakill", snapshot)
+                self.assertTrue(snapshot["heroes"]["157"]["augments"])
+
+    def test_map_invalid_sample_rejected(self):
+        for changes in (dict(games=0), dict(games=True), dict(wins=-1), dict(wins=3001), dict(wins=False),
+                        dict(win_rate=.333334), dict(win_rate=float("nan")), dict(win_rate=True),
+                        dict(low_sample=True), dict(low_sample=0)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                collect.pentakill_rows({"157": {"3170": BONUS | changes}}, ["157"])
+
+    def test_map_refresh_and_fallback(self):
+        self.refresh()
+        old = json.loads(self.stats.read_bytes())["pentakill"]
+        for seq in (27, 28, 29):
+            with self.subTest(seq=seq):
+                self.batch["buildTimeUnixMs"] += 1
+                self.responses[LATEST]["seq"] = seq
+                fetch = self.refresh()
+                snapshot = json.loads(self.stats.read_bytes())
+                self.assertEqual(snapshot["build"], self.batch["buildTimeUnixMs"])
+                self.assertEqual(snapshot["pentakill"], old)
+                expected = [self.index, LATEST]
+                if seq == 29:
+                    expected.append(TAG.replace("v28", "v29"))
+                self.assertEqual([call.args[0] for call in fetch.call_args_list], expected)
+        self.batch["buildTimeUnixMs"] += 1
+        self.responses[TAG.replace("v28", "v29")] = self.responses[TAG]
+        self.refresh()
+        self.assertEqual(json.loads(self.stats.read_bytes())["pentakill"]["seq"], 29)
+
+    def test_map_fallback_requires_same_patch_valid_checksum_and_rows(self):
+        self.refresh()
+        raw = self.stats.read_bytes()
+        with patch.object(collect, "download", side_effect=TimeoutError):
+            self.assertIsNone(collect.pentakill_stats("16.25", ["157"], raw))
+            self.assertIsNone(collect.pentakill_stats("16.24", ["157", "21"], raw))
+            for change in (dict(region="KR"), dict(patch="16.23"), dict(seq=-1),
+                           dict(heroes={"157": {"3170": [.9, 3, True]}}),
+                           dict(heroes={"157": {"999": [.5, 2, True]}})):
+                with self.subTest(change=change):
+                    old = json.loads(raw)
+                    old["pentakill"].update(change)
+                    self.assertIsNone(collect.pentakill_stats("16.24", ["157"], collect.encode(old)))
+        self.stats.write_bytes(raw + b" ")
+        self.batch["buildTimeUnixMs"] += 1
+        del self.responses[LATEST]
+        self.refresh()
+        self.assertNotIn("pentakill", json.loads(self.stats.read_bytes()))
 
     def test_same_batch_upgrade_catalogue_and_noop(self):
-        self.assertGreaterEqual(collect.COLLECTOR_REVISION, 3)
+        self.assertGreaterEqual(collect.COLLECTOR_REVISION, 4)
         with patch.object(collect, "COLLECTOR_REVISION", 2):
             self.refresh()
         previous = json.loads(self.manifest.read_bytes())
@@ -168,15 +272,22 @@ class SnapshotTests(unittest.TestCase):
         old = json.loads(self.stats.read_bytes())
         old["items"].pop("3153")
         old["heroes"]["157"].pop("destinyItems")
+        old.pop("pentakill")
         original = collect.encode(old)
         previous.update(size=len(original), sha256=hashlib.sha256(original).hexdigest())
         self.stats.write_bytes(original)
         self.manifest.write_bytes(collect.encode(previous))
-        with patch.object(collect, "COLLECTOR_REVISION", 3):
+        with patch.object(collect, "COLLECTOR_REVISION", 4):
             self.refresh()
             raw = self.stats.read_bytes()
             doc, data = json.loads(self.manifest.read_bytes()), json.loads(raw)
-            self.assertEqual(doc["publicSeq"], 2026121703)
+            self.assertEqual(doc["publicSeq"], 2026121704)
+            self.assertEqual(data["pentakill"], {
+                "schema": 1, "source": "https://github.com/czgreat/aramhex-data", "license": "CC BY-NC 4.0",
+                "region": "CN", "patch": "16.24", "seq": 28, "snapshotAt": STAMP,
+                "heroes": {"157": {"3170": [.333333, 3000, False], "3173": [.5, 2, True]}},
+            })
+            self.assertEqual(set(data["augments"]), {"1058", "3048", "3081"})
             self.assertEqual(doc["sha256"], hashlib.sha256(raw).hexdigest())
             self.assertEqual(doc["size"], len(raw))
             self.assertEqual(data["spellNames"]["4"], "闪现")
@@ -187,7 +298,7 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(data["heroes"]["157"]["starters"], [[[1036, 1036, 3144], .65, 100]])
             with patch.object(collect, "metadata", side_effect=AssertionError("recollected current batch")), \
                     patch.object(collect, "write_file", side_effect=AssertionError("rewrote current batch")):
-                self.refresh()
+                self.refresh().assert_called_once_with(self.index)
 
     def test_rollback_preserves_both_files(self):
         self.refresh()
